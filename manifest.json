@@ -1,0 +1,23 @@
+{
+  "contract": 2,
+  "identity": {
+    "name": "@absolutejs/procore",
+    "category": "integrations",
+    "tagline": "Read Procore catalogs and delivery logs",
+    "description": "Typed Procore catalog and delivery-log adapter with bounded transport and explicit uncertain write outcomes.",
+    "docsUrl": "https://github.com/absolutejs/procore"
+  },
+  "discovery": {
+    "intents": ["read Procore catalogs and delivery logs"],
+    "keywords": ["integrations", "procore"]
+  },
+  "integration": {
+    "mode": "code-first",
+    "description": "Import @absolutejs/procore in application code."
+  },
+  "settings": {
+    "type": "object",
+    "properties": {}
+  },
+  "wiring": []
+}
