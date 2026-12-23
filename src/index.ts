@@ -1,13 +1,50 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import {
+  procoreFailureKind,
+  recordProcoreProblem,
+  recordProcoreSuccess,
+  type ProcoreFailureKind,
+} from "./healthLog";
+
 export class ProcoreError extends Error {
   constructor(
     public readonly code: string,
     public readonly outcome: "rejected" | "unknown" = "rejected",
     public readonly httpStatus?: number,
+    options?: ErrorOptions,
   ) {
-    super(`Procore request failed: ${code}`);
+    super(`Procore request failed: ${code}`, options);
     this.name = "ProcoreError";
   }
 }
+
+/* Per operation: whether it got as far as asking Procore. A failure before
+ * that is a mistake in the caller's own input, and says nothing about
+ * Procore. */
+const operation = new AsyncLocalStorage<{ asked: boolean }>();
+const asking = () => {
+  const call = operation.getStore();
+  if (call) call.asked = true;
+};
+const LIMIT_CODES = new Set(["ITEM_LIMIT", "PAGE_LIMIT", "RESPONSE_TOO_LARGE"]);
+/* What a failure says about Procore, for `@absolutejs/procore/health`. */
+const failureKind = (error: unknown): ProcoreFailureKind => {
+  if (!(error instanceof ProcoreError)) return procoreFailureKind(error);
+  if (error.httpStatus !== undefined) {
+    const kind = procoreFailureKind(error);
+    return kind === "credentials" && error.httpStatus === 403
+      ? "permission"
+      : kind;
+  }
+  if (error.code === "UNAVAILABLE" || error.code === "UPLOAD_UNAVAILABLE")
+    return procoreFailureKind(error) === "timeout" ? "timeout" : "down";
+  if (error.code === "INVALID_TOKEN") return "credentials";
+  if (LIMIT_CODES.has(error.code)) return "configuration";
+  if (error.code === "UNSAFE_UPLOAD_DESTINATION") return "unsafe";
+  return "protocol";
+};
+const timedOut = () =>
+  new DOMException("Procore request timed out", "TimeoutError");
 export type ProcoreEnvironment = "sandbox" | "production";
 export type Reference = { id: string; name: string };
 export type Project = Reference & {
@@ -187,6 +224,27 @@ export type ProcoreOptions = {
   maxItems?: number;
 };
 export function createProcoreClient(options: ProcoreOptions) {
+  /* Each operation records its outcome; an abort of the caller's signal and
+   * the caller's own input mistakes aren't recorded. */
+  const watch =
+    <Args extends unknown[], Result>(
+      name: string,
+      run: (...args: Args) => Promise<Result>,
+    ) =>
+    (...args: Args): Promise<Result> => {
+      const call = { asked: false };
+      return operation.run(call, async () => {
+        try {
+          const result = await run(...args);
+          recordProcoreSuccess("api", name);
+          return result;
+        } catch (error) {
+          if (call.asked && !options.signal?.aborted)
+            recordProcoreProblem("api", name, failureKind(error));
+          throw error;
+        }
+      });
+    };
   if (!["sandbox", "production"].includes(options.environment))
     throw new ProcoreError("INVALID_ENVIRONMENT");
   const origin =
@@ -206,11 +264,12 @@ export function createProcoreClient(options: ProcoreOptions) {
     body?: unknown,
   ) {
     options.signal?.throwIfAborted();
+    asking();
     const token = await options.accessToken();
     options.signal?.throwIfAborted();
     if (!token || /[\r\n]/.test(token)) throw new ProcoreError("INVALID_TOKEN");
     const controller = new AbortController(),
-      timer = setTimeout(() => controller.abort(), timeout);
+      timer = setTimeout(() => controller.abort(timedOut()), timeout);
     const write = body !== undefined;
     try {
       const r = await (options.fetch ?? globalThis.fetch)(origin + path, {
@@ -272,7 +331,12 @@ export function createProcoreClient(options: ProcoreOptions) {
           throw new ProcoreError(e.code, "unknown");
         throw e;
       }
-      throw new ProcoreError("UNAVAILABLE", write ? "unknown" : "rejected");
+      throw new ProcoreError(
+        "UNAVAILABLE",
+        write ? "unknown" : "rejected",
+        undefined,
+        { cause: e },
+      );
     } finally {
       clearTimeout(timer);
     }
@@ -321,7 +385,7 @@ export function createProcoreClient(options: ProcoreOptions) {
     throw new ProcoreError("PAGE_LIMIT");
   }
   return {
-    uploadFile: async (
+    uploadFile: watch("uploadFile", async (
       companyId: string,
       projectId: string,
       file: { name: string; contentType: string; bytes: Uint8Array },
@@ -382,7 +446,7 @@ export function createProcoreClient(options: ProcoreOptions) {
         file.name,
       );
       const controller = new AbortController(),
-        timer = setTimeout(() => controller.abort(), timeout);
+        timer = setTimeout(() => controller.abort(timedOut()), timeout);
       try {
         options.signal?.throwIfAborted();
         const response = await (options.fetch ?? globalThis.fetch)(url, {
@@ -403,14 +467,16 @@ export function createProcoreClient(options: ProcoreOptions) {
         return { id: uuid };
       } catch (e) {
         if (e instanceof ProcoreError) throw e;
-        throw new ProcoreError("UPLOAD_UNAVAILABLE", "unknown");
+        throw new ProcoreError("UPLOAD_UNAVAILABLE", "unknown", undefined, {
+          cause: e,
+        });
       } finally {
         clearTimeout(timer);
       }
-    },
-    companies: () =>
-      list("/rest/v1.0/companies", undefined, { view: "compact" }, reference),
-    projects: (companyId: string) =>
+    }),
+    companies: watch("companies", () =>
+      list("/rest/v1.0/companies", undefined, { view: "compact" }, reference)),
+    projects: watch("projects", (companyId: string) =>
       list(
         "/rest/v1.1/projects",
         id(companyId),
@@ -420,58 +486,58 @@ export function createProcoreClient(options: ProcoreOptions) {
           "filters[by_status]": "Active",
         },
         project,
-      ),
-    users: (companyId: string, projectId: string) =>
+      )),
+    users: watch("users", (companyId: string, projectId: string) =>
       list(
         `/rest/v1.0/projects/${id(projectId)}/users`,
         id(companyId),
         { view: "compact" },
         reference,
-      ),
-    vendors: (companyId: string, projectId: string) =>
+      )),
+    vendors: watch("vendors", (companyId: string, projectId: string) =>
       list(
         `/rest/v1.1/projects/${id(projectId)}/vendors`,
         id(companyId),
         { view: "name" },
         reference,
-      ),
-    locations: (companyId: string, projectId: string) =>
+      )),
+    locations: watch("locations", (companyId: string, projectId: string) =>
       list(
         `/rest/v1.0/projects/${id(projectId)}/locations`,
         id(companyId),
         {},
         reference,
-      ),
-    costCodes: (companyId: string, projectId: string) =>
+      )),
+    costCodes: watch("costCodes", (companyId: string, projectId: string) =>
       list(
         "/rest/v1.0/cost_codes",
         id(companyId),
         { project_id: id(projectId) },
         costCode,
-      ),
-    purchaseOrders: (companyId: string, projectId: string) =>
+      )),
+    purchaseOrders: watch("purchaseOrders", (companyId: string, projectId: string) =>
       list(
         "/rest/v1.0/purchase_order_contracts",
         id(companyId),
         { project_id: id(projectId), view: "compact" },
         contract,
-      ),
-    contracts: (companyId: string, projectId: string) =>
+      )),
+    contracts: watch("contracts", (companyId: string, projectId: string) =>
       list(
         `/rest/v2.0/companies/${id(companyId)}/projects/${id(projectId)}/commitment_contracts`,
         id(companyId),
         { view: "default" },
         contract,
         true,
-      ),
-    deliveryLogs: (companyId: string, projectId: string, logDate: string) =>
+      )),
+    deliveryLogs: watch("deliveryLogs", (companyId: string, projectId: string, logDate: string) =>
       list(
         `/rest/v1.0/projects/${id(projectId)}/delivery_logs`,
         id(companyId),
         { log_date: date(logDate), "filters[status]": "all" },
         log,
-      ),
-    deliveryLog: async (companyId: string, projectId: string, logId: string) =>
+      )),
+    deliveryLog: watch("deliveryLog", async (companyId: string, projectId: string, logId: string) =>
       log(
         (
           await request(
@@ -479,8 +545,8 @@ export function createProcoreClient(options: ProcoreOptions) {
             id(companyId),
           )
         ).value,
-      ),
-    createDeliveryLog: async (
+      )),
+    createDeliveryLog: watch("createDeliveryLog", async (
       companyId: string,
       projectId: string,
       input: DeliveryLogInput,
@@ -494,7 +560,7 @@ export function createProcoreClient(options: ProcoreOptions) {
       } catch {
         throw new ProcoreError("INVALID_RECEIPT", "unknown");
       }
-    },
+    }),
   };
 }
 export type ProcoreClient = ReturnType<typeof createProcoreClient>;

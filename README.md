@@ -33,3 +33,29 @@ Run `bun run typecheck`, `bun test`, and `bun run build`.
 `uploadFile(companyId, projectId, {name, contentType, bytes})` supports PDF, JPEG, PNG and UTF-8 plain text up to 2 MiB. It obtains project-scoped Procore upload instructions and sends signed form fields and file bytes to the returned S3 destination without an OAuth header. Redirects and non-S3 destinations are rejected. It returns the upload ID for `DeliveryLogInput.uploadIds`. Unassociated uploads may expire; persist your upload receipts and associate them promptly. An interrupted upload may leave an orphan; it does not establish a delivery log.
 
 Delivery writes require `timeHour` and `timeMinute`. Use the reviewed date/time and retain the time zone in your business snapshot. Receipts expose attachment names, record IDs, and upload IDs when identifiable from Procore download paths; signed download URLs are omitted. Missing attachment identity must not be treated as proof of a matching attachment. `signal` cancels in-flight requests and prevents sends after asynchronous credential resolution.
+
+## Health
+
+`@absolutejs/procore/health` gives `@absolutejs/health` one check,
+`procore_api`, and there is nothing to wire: every client operation records
+its outcome.
+
+```ts
+import { createHealthChecker } from "@absolutejs/health";
+import { createProcoreHealthChecks } from "@absolutejs/procore/health";
+
+const checker = createHealthChecker({ checks: createProcoreHealthChecks() });
+```
+
+Each operation (`companies`, `projects`, `vendors`, `deliveryLogs`,
+`createDeliveryLog`, `uploadFile` and the rest) is judged by itself. These fail
+at once: a refused token (401, or an empty token from `accessToken`), a refused
+permission (403), and an answer over the client's `maxBytes`, `maxPages` or
+`maxItems`. Rate limits, timeouts, unreachable or failing servers and
+unreadable answers fail after repeated failures. A failure before anything is
+sent to Procore (an invalid ID, date, file or delivery log) is the caller's
+own mistake and isn't recorded, and neither is an abort of the caller's
+`signal`. The check keeps operation names and outcome kinds only: never a
+token, ID or response body. `observed.failing` names the failing operations.
+
+`@absolutejs/health` 0.6 or 0.7 is an optional peer, used for types only.
